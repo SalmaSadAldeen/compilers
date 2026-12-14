@@ -35,7 +35,7 @@
                 <version>4.13.2</version>
                 <configuration>
                     <sourceDirectory>${project.basedir}/src/main/java/org/example</sourceDirectory>
-                    <outputDirectory>${project.build.directory}/generated-sources/antlr4</outputDirectory>
+                    <outputDirectory>${project.build.directory}/generated-sources/antlr4/org/example</outputDirectory>
                     <arguments><argument>-package</argument><argument>org.example</argument></arguments>
                 </configuration>
                 <executions><execution><goals><goal>antlr4</goal></goals></execution></executions>

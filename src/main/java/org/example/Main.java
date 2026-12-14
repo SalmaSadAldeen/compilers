@@ -3,9 +3,11 @@ package org.example;
 import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +18,15 @@ import java.util.Deque;
 import java.util.List;
 
 public class Main {
+    public record ParseResult(
+            List<String> lexicalErrors,
+            List<String> syntaxErrors,
+            String parseTree) {
+        public boolean isValid() {
+            return lexicalErrors.isEmpty() && syntaxErrors.isEmpty();
+        }
+    }
+
     public static void main(String[] args) throws IOException {
         String filePath = args.length > 0
                 ? args[0]
@@ -48,17 +59,20 @@ public class Main {
         while (true) {
             Token token = lexer.nextToken();
             int type = token.getType();
-            if (type == Token.EOF) break;
+            if (type == Token.EOF)
+                break;
 
             // Keep track of delimiters for reporting unfinished templates.
             if (type == MiniJS.TEMPLATE_START) {
                 openTemplates.push(token);
             } else if (type == MiniJS.TEMPLATE_END) {
-                if (!openTemplates.isEmpty()) openTemplates.pop();
+                if (!openTemplates.isEmpty())
+                    openTemplates.pop();
             } else if (type == MiniJS.TEMPLATE_EXPR_START) {
                 openExpressions.push(token);
             } else if (type == MiniJS.TEMPLATE_EXPR_END) {
-                if (!openExpressions.isEmpty()) openExpressions.pop();
+                if (!openExpressions.isEmpty())
+                    openExpressions.pop();
             }
 
             if (isErrorToken(type)) {
@@ -99,7 +113,85 @@ public class Main {
         }
 
         System.out.println("\n--- Lexical Errors: " + errors.size() + " ---");
-        for (String error : errors) System.out.println(error);
+        for (String error : errors)
+            System.out.println(error);
+
+        if (!errors.isEmpty()) {
+            System.out.println("\n--- Syntax Analysis Skipped (fix lexical errors first) ---");
+            return;
+        }
+
+        CharStream parserInput = CharStreams.fromPath(
+                Paths.get(filePath), StandardCharsets.UTF_8);
+        ParseResult parseResult = parseCharStream(parserInput);
+
+        System.out.println("\n--- Syntax Errors: " + parseResult.syntaxErrors().size() + " ---");
+        for (String error : parseResult.syntaxErrors()) {
+            System.out.println(error);
+        }
+
+        if (parseResult.isValid()) {
+            System.out.println("\n--- Parse Tree ---");
+            System.out.println(parseResult.parseTree());
+        }
+    }
+
+    public static ParseResult parse(String source) {
+        return parseCharStream(CharStreams.fromString(source));
+    }
+
+    private static ParseResult parseCharStream(CharStream input) {
+        List<String> lexicalErrors = new ArrayList<>();
+        List<String> syntaxErrors = new ArrayList<>();
+
+        MiniJS lexer = new MiniJS(input);
+        lexer.removeErrorListeners();
+        lexer.addErrorListener(new BaseErrorListener() {
+            @Override
+            public void syntaxError(
+                    Recognizer<?, ?> recognizer,
+                    Object offendingSymbol,
+                    int line,
+                    int column,
+                    String message,
+                    RecognitionException exception) {
+                lexicalErrors.add("Lexical error at " + line + ":" + column + " - " + message);
+            }
+        });
+
+        CommonTokenStream tokens = new CommonTokenStream(lexer);
+        tokens.fill();
+        for (Token token : tokens.getTokens()) {
+            if (isErrorToken(token.getType())) {
+                lexicalErrors.add("Lexical error at " + token.getLine() + ":"
+                        + token.getCharPositionInLine() + " - "
+                        + lexer.getVocabulary().getSymbolicName(token.getType())
+                        + ": " + printable(token.getText()));
+            }
+        }
+
+        MiniJSParser parser = new MiniJSParser(tokens);
+        parser.removeErrorListeners();
+        parser.addErrorListener(new BaseErrorListener() {
+            @Override
+            public void syntaxError(
+                    Recognizer<?, ?> recognizer,
+                    Object offendingSymbol,
+                    int line,
+                    int column,
+                    String message,
+                    RecognitionException exception) {
+                String tokenText = offendingSymbol instanceof Token t
+                        ? printable(t.getText())
+                        : String.valueOf(offendingSymbol);
+                syntaxErrors.add("Syntax error at " + line + ":" + column
+                        + " near [" + tokenText + "] - " + message);
+            }
+        });
+
+        ParseTree tree = parser.program();
+        String treeText = syntaxErrors.isEmpty() ? tree.toStringTree(parser) : "";
+        return new ParseResult(lexicalErrors, syntaxErrors, treeText);
     }
 
     private static boolean isErrorToken(int type) {
@@ -112,7 +204,8 @@ public class Main {
     }
 
     private static String printable(String text) {
-        if (text == null) return "";
+        if (text == null)
+            return "";
         return text.replace("\r", "\\r")
                 .replace("\n", "\\n")
                 .replace("\t", "\\t")
