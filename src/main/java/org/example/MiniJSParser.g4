@@ -3,7 +3,7 @@ parser grammar MiniJSParser;
 options { tokenVocab=MiniJS; }
 
 // =====================================
-// PROGRAM AND STATEMENTS
+// 1.PROGRAM AND STATEMENTS
 // =====================================
 
 program
@@ -93,7 +93,7 @@ objectBindingProperty
     ;
 
 // =====================================
-// CONTROL FLOW
+// 2.CONTROL FLOW
 // =====================================
 
 ifStatement
@@ -197,7 +197,7 @@ expressionStatement
     ;
 
 // =====================================
-// FUNCTIONS
+// 3.FUNCTIONS
 // =====================================
 
 functionDeclaration
@@ -361,7 +361,7 @@ getOrSetKeyword
     ;
 
 // =====================================
-// EXPRESSIONS AND PRECEDENCE
+// 4.EXPRESSIONS AND PRECEDENCE
 // =====================================
 
 // Single directly left-recursive expression rule.
@@ -515,7 +515,7 @@ argument
     ;
 
 // =====================================
-// PRIMARY EXPRESSIONS
+// 5.PRIMARY EXPRESSIONS
 // =====================================
 
 primaryExpression
