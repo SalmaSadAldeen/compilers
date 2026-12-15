@@ -11,6 +11,7 @@ import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -123,7 +124,8 @@ public class Main {
 
         CharStream parserInput = CharStreams.fromPath(
                 Paths.get(filePath), StandardCharsets.UTF_8);
-        ParseResult parseResult = parseCharStream(parserInput);
+        Path htmlOutput = Paths.get("target/parse-tree.html").toAbsolutePath();
+        ParseResult parseResult = parseCharStream(parserInput, filePath, htmlOutput);
 
         System.out.println("\n--- Syntax Errors: " + parseResult.syntaxErrors().size() + " ---");
         for (String error : parseResult.syntaxErrors()) {
@@ -131,16 +133,19 @@ public class Main {
         }
 
         if (parseResult.isValid()) {
-            System.out.println("\n--- Parse Tree ---");
-            System.out.println(parseResult.parseTree());
+            System.out.println("\n--- Visual Parse Tree HTML ---");
+            System.out.println(htmlOutput.toUri());
         }
     }
 
     public static ParseResult parse(String source) {
-        return parseCharStream(CharStreams.fromString(source));
+        return parseCharStream(CharStreams.fromString(source), "<input>", null);
     }
 
-    private static ParseResult parseCharStream(CharStream input) {
+    private static ParseResult parseCharStream(
+            CharStream input,
+            String sourceName,
+            Path htmlOutput) {
         List<String> lexicalErrors = new ArrayList<>();
         List<String> syntaxErrors = new ArrayList<>();
 
@@ -191,6 +196,13 @@ public class Main {
 
         ParseTree tree = parser.program();
         String treeText = syntaxErrors.isEmpty() ? tree.toStringTree(parser) : "";
+        if (lexicalErrors.isEmpty() && syntaxErrors.isEmpty() && htmlOutput != null) {
+            try {
+                ParseTreeVisualizer.writeHtmlTree(tree, parser, sourceName, htmlOutput);
+            } catch (IOException e) {
+                System.out.println("Warning: could not write HTML tree: " + e.getMessage());
+            }
+        }
         return new ParseResult(lexicalErrors, syntaxErrors, treeText);
     }
 
