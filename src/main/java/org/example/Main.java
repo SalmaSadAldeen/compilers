@@ -7,11 +7,12 @@ import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
-import org.antlr.v4.runtime.tree.ParseTree;
+import org.example.ast.Program;
+import org.example.semantic.SemanticAnalyzer;
+import org.example.visitor.ASTBuilder;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -22,26 +23,51 @@ public class Main {
     public record ParseResult(
             List<String> lexicalErrors,
             List<String> syntaxErrors,
-            String parseTree) {
+            List<String> semanticErrors,
+            String parseTree,
+            Program ast) {
+        /** Semantic diagnostics do not prevent construction of a valid syntax tree. */
         public boolean isValid() {
             return lexicalErrors.isEmpty() && syntaxErrors.isEmpty();
         }
     }
 
     public static void main(String[] args) throws IOException {
-        String filePath = args.length > 0
-                ? args[0]
-                : "src/input.js";
+        boolean checkNames = false;
+        String filePath = null;
+        for (String arg : args) {
+            if (arg.equals("--semantic")) checkNames = true;
+            else if (filePath == null) filePath = arg;
+            else throw new IllegalArgumentException("Usage: Main [--semantic] [file.js]");
+        }
+        if (filePath == null) filePath = "src/input.js";
 
         CharStream input = CharStreams.fromPath(
                 Paths.get(filePath), StandardCharsets.UTF_8);
-        MiniJS lexer = new MiniJS(input);
+        ParseResult result = parseCharStream(input, true, checkNames);
+        if (result.isValid()) {
+            if (checkNames) {
+                System.out.println("\n--- Semantic Errors: " + result.semanticErrors().size() + " ---");
+                result.semanticErrors().forEach(System.out::println);
+            }
+            System.out.println("\n--- Abstract Syntax Tree (AST) ---");
+            System.out.println(result.ast().prettyPrint(""));
+        }
+    }
 
-        List<Token> validTokens = new ArrayList<>();
+    public static ParseResult parse(String source) {
+        return parse(source, false);
+    }
+
+    public static ParseResult parse(String source, boolean checkNames) {
+        return parseCharStream(CharStreams.fromString(source), false, checkNames);
+    }
+
+    private static ParseResult parseCharStream(CharStream input, boolean report, boolean checkNames) {
         List<String> errors = new ArrayList<>();
         Deque<Token> openTemplates = new ArrayDeque<>();
         Deque<Token> openExpressions = new ArrayDeque<>();
-
+        MiniJS lexer = new MiniJS(input);
         lexer.removeErrorListeners();
         lexer.addErrorListener(new BaseErrorListener() {
             @Override
@@ -57,8 +83,9 @@ public class Main {
             }
         });
 
-        while (true) {
-            Token token = lexer.nextToken();
+        CommonTokenStream tokens = new CommonTokenStream(lexer);
+        tokens.fill();
+        for (Token token : tokens.getTokens()) {
             int type = token.getType();
             if (type == Token.EOF)
                 break;
@@ -81,8 +108,6 @@ public class Main {
                         + token.getCharPositionInLine() + " - "
                         + lexer.getVocabulary().getSymbolicName(type)
                         + ": " + printable(token.getText()));
-            } else {
-                validTokens.add(token);
             }
         }
 
@@ -97,84 +122,19 @@ public class Main {
                     + " - Unclosed template literal");
         }
 
-        System.out.println("--- Tokens Found ---");
-        for (Token token : validTokens) {
-            String typeName = lexer.getVocabulary()
-                    .getSymbolicName(token.getType());
-            if (typeName == null) {
-                typeName = lexer.getVocabulary()
-                        .getDisplayName(token.getType());
-            }
-            System.out.printf(
-                    "Text: [%s] -> Type: %s (%d:%d)%n",
-                    printable(token.getText()),
-                    typeName,
-                    token.getLine(),
-                    token.getCharPositionInLine());
+        if (report) {
+            printTokens(lexer, tokens.getTokens());
+            System.out.println("\n--- Lexical Errors: " + errors.size() + " ---");
+            errors.forEach(System.out::println);
         }
-
-        System.out.println("\n--- Lexical Errors: " + errors.size() + " ---");
-        for (String error : errors)
-            System.out.println(error);
-
         if (!errors.isEmpty()) {
-            System.out.println("\n--- Syntax Analysis Skipped (fix lexical errors first) ---");
-            return;
+            if (report) {
+                System.out.println("\n--- Syntax Analysis Skipped (fix lexical errors first) ---");
+            }
+            return new ParseResult(List.copyOf(errors), List.of(), List.of(), "", null);
         }
 
-        CharStream parserInput = CharStreams.fromPath(
-                Paths.get(filePath), StandardCharsets.UTF_8);
-        Path htmlOutput = Paths.get("target/parse-tree.html").toAbsolutePath();
-        ParseResult parseResult = parseCharStream(parserInput, filePath, htmlOutput);
-
-        System.out.println("\n--- Syntax Errors: " + parseResult.syntaxErrors().size() + " ---");
-        for (String error : parseResult.syntaxErrors()) {
-            System.out.println(error);
-        }
-
-        if (parseResult.isValid()) {
-            System.out.println("\n--- Visual Parse Tree HTML ---");
-            System.out.println(htmlOutput.toUri());
-        }
-    }
-
-    public static ParseResult parse(String source) {
-        return parseCharStream(CharStreams.fromString(source), "<input>", null);
-    }
-
-    private static ParseResult parseCharStream(
-            CharStream input,
-            String sourceName,
-            Path htmlOutput) {
-        List<String> lexicalErrors = new ArrayList<>();
         List<String> syntaxErrors = new ArrayList<>();
-
-        MiniJS lexer = new MiniJS(input);
-        lexer.removeErrorListeners();
-        lexer.addErrorListener(new BaseErrorListener() {
-            @Override
-            public void syntaxError(
-                    Recognizer<?, ?> recognizer,
-                    Object offendingSymbol,
-                    int line,
-                    int column,
-                    String message,
-                    RecognitionException exception) {
-                lexicalErrors.add("Lexical error at " + line + ":" + column + " - " + message);
-            }
-        });
-
-        CommonTokenStream tokens = new CommonTokenStream(lexer);
-        tokens.fill();
-        for (Token token : tokens.getTokens()) {
-            if (isErrorToken(token.getType())) {
-                lexicalErrors.add("Lexical error at " + token.getLine() + ":"
-                        + token.getCharPositionInLine() + " - "
-                        + lexer.getVocabulary().getSymbolicName(token.getType())
-                        + ": " + printable(token.getText()));
-            }
-        }
-
         MiniJSParser parser = new MiniJSParser(tokens);
         parser.removeErrorListeners();
         parser.addErrorListener(new BaseErrorListener() {
@@ -194,16 +154,37 @@ public class Main {
             }
         });
 
-        ParseTree tree = parser.program();
-        String treeText = syntaxErrors.isEmpty() ? tree.toStringTree(parser) : "";
-        if (lexicalErrors.isEmpty() && syntaxErrors.isEmpty() && htmlOutput != null) {
-            try {
-                ParseTreeVisualizer.writeHtmlTree(tree, parser, sourceName, htmlOutput);
-            } catch (IOException e) {
-                System.out.println("Warning: could not write HTML tree: " + e.getMessage());
-            }
+        var tree = parser.prog();
+        if (report) {
+            System.out.println("\n--- Syntax Errors: " + syntaxErrors.size() + " ---");
+            syntaxErrors.forEach(System.out::println);
         }
-        return new ParseResult(lexicalErrors, syntaxErrors, treeText);
+        if (!syntaxErrors.isEmpty()) {
+            return new ParseResult(List.of(), List.copyOf(syntaxErrors), List.of(), "", null);
+        }
+
+        Program ast = (Program) new ASTBuilder().visit(tree);
+        List<String> semanticErrors = checkNames ? SemanticAnalyzer.analyze(tree) : List.of();
+        return new ParseResult(List.of(), List.of(), semanticErrors, tree.toStringTree(parser), ast);
+    }
+
+    private static void printTokens(MiniJS lexer, List<Token> tokens) {
+        System.out.println("--- Tokens Found ---");
+        for (Token token : tokens) {
+            if (token.getType() == Token.EOF || isErrorToken(token.getType())) continue;
+            String typeName = lexer.getVocabulary()
+                    .getSymbolicName(token.getType());
+            if (typeName == null) {
+                typeName = lexer.getVocabulary()
+                        .getDisplayName(token.getType());
+            }
+            System.out.printf(
+                    "Text: [%s] -> Type: %s (%d:%d)%n",
+                    printable(token.getText()),
+                    typeName,
+                    token.getLine(),
+                    token.getCharPositionInLine());
+        }
     }
 
     private static boolean isErrorToken(int type) {

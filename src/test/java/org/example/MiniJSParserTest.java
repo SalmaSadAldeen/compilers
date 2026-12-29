@@ -2,7 +2,6 @@ package org.example;
 
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
-import org.antlr.v4.runtime.tree.ParseTree;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -10,21 +9,33 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class MiniJSParserTest {
 
-    private MiniJSParser.ProgramContext parseTree(String source, MiniJSParser[] outParser) {
+    private MiniJSParser.ProgramContext parseTree(String source) {
         MiniJS lexer = new MiniJS(CharStreams.fromString(source));
         lexer.removeErrorListeners();
         CommonTokenStream tokens = new CommonTokenStream(lexer);
         MiniJSParser parser = new MiniJSParser(tokens);
         parser.removeErrorListeners();
-        outParser[0] = parser;
-        MiniJSParser.ProgramContext tree = parser.program();
+        var tree = parser.prog();
         assertEquals(0, parser.getNumberOfSyntaxErrors(), "Unexpected syntax error for: " + source);
-        return tree;
+        return assertInstanceOf(MiniJSParser.ProgramContext.class, tree);
+    }
+
+    private MiniJSParser.ExpressionContext firstExpression(MiniJSParser.StatementContext statement) {
+        var stmt = assertInstanceOf(MiniJSParser.StmtExpressionContext.class, statement);
+        var expr = assertInstanceOf(MiniJSParser.ExpressionStatementContext.class, stmt.expressionStmt());
+        var sequence = assertInstanceOf(MiniJSParser.SequenceExpressionContext.class, expr.sequenceExpr());
+        return sequence.expression(0);
+    }
+
+    private MiniJSParser.ExpressionContext parseExpression(String source) {
+        return firstExpression(parseTree(source).statement(0));
     }
 
     private void assertValid(String source) {
@@ -112,92 +123,107 @@ class MiniJSParserTest {
     }
 
     @Test
-    void precedenceMatchesJavaScriptSpecification() {
-        MiniJSParser[] p = new MiniJSParser[1];
+    void generatedVisitorVisitsProgramAndLeftAssociativeAddition() {
+        var visited = new ArrayList<String>();
+        var visitor = new MiniJSParserBaseVisitor<Void>() {
+            @Override
+            public Void visitProgram(MiniJSParser.ProgramContext ctx) {
+                visited.add("Program");
+                return visitChildren(ctx);
+            }
 
+            @Override
+            public Void visitAdditiveExpression(MiniJSParser.AdditiveExpressionContext ctx) {
+                visited.add(ctx.op.getText());
+                return visitChildren(ctx);
+            }
+
+            @Override
+            public Void visitLiteral(MiniJSParser.LiteralContext ctx) {
+                visited.add(ctx.getText());
+                return null;
+            }
+        };
+        visitor.visit(parseTree("1 + 2 + 3;"));
+        assertEquals(List.of("Program", "+", "+", "1", "2", "3"), visited);
+    }
+
+    @Test
+    void precedenceMatchesJavaScriptSpecification() {
         // 1 + 2 * 3 => 1 + (2 * 3)
-        var addTree = parseTree("1 + 2 * 3;", p);
-        var addExpr = addTree.statement(0).expressionStatement()
-                .sequenceExpression().expression(0);
-        assertInstanceOf(MiniJSParser.AdditiveExpressionContext.class, addExpr);
-        var addCtx = (MiniJSParser.AdditiveExpressionContext) addExpr;
+        var addCtx = assertInstanceOf(MiniJSParser.AdditiveExpressionContext.class,
+                parseExpression("1 + 2 * 3;"));
         assertInstanceOf(MiniJSParser.MultiplicativeExpressionContext.class, addCtx.expression(1));
 
         // a && !b => a && (!b)
-        var andTree = parseTree("a && !b;", p);
-        var andExpr = andTree.statement(0).expressionStatement()
-                .sequenceExpression().expression(0);
-        var andCtx = assertInstanceOf(MiniJSParser.LogicalAndExpressionContext.class, andExpr);
+        var andCtx = assertInstanceOf(MiniJSParser.LogicalAndExpressionContext.class,
+                parseExpression("a && !b;"));
         assertInstanceOf(MiniJSParser.UnaryExpressionContext.class, andCtx.expression(1));
 
         // a || b && c => a || (b && c)
-        var orTree = parseTree("a || b && c;", p);
-        var orExpr = orTree.statement(0).expressionStatement()
-                .sequenceExpression().expression(0);
-        var orCtx = assertInstanceOf(MiniJSParser.LogicalOrExpressionContext.class, orExpr);
+        var orCtx = assertInstanceOf(MiniJSParser.LogicalOrExpressionContext.class,
+                parseExpression("a || b && c;"));
         assertInstanceOf(MiniJSParser.LogicalAndExpressionContext.class, orCtx.expression(1));
 
+        // await f() + 1 => (await f()) + 1
+        var sum = assertInstanceOf(MiniJSParser.AdditiveExpressionContext.class,
+                parseExpression("await f() + 1;"));
+        var awaited = assertInstanceOf(MiniJSParser.AwaitExpressionContext.class, sum.expression(0));
+        assertInstanceOf(MiniJSParser.CallExpressionContext.class, awaited.expression());
+
         // yield 1 + 2 => yield (1 + 2)
-        var yieldTree = parseTree("function* g() { yield 1 + 2; }", p);
-        var fnDecl = yieldTree.statement(0).functionDeclaration();
-        var yieldStmt = fnDecl.block().statement(0).expressionStatement();
-        var yieldExpr = assertInstanceOf(
-                MiniJSParser.YieldExpressionContext.class,
-                yieldStmt.sequenceExpression().expression(0));
-        assertInstanceOf(MiniJSParser.AdditiveExpressionContext.class, yieldExpr.yieldOperand().expression());
+        var yieldTree = parseTree("function* g() { yield 1 + 2; }");
+        var fn = assertInstanceOf(MiniJSParser.StmtFunctionContext.class, yieldTree.statement(0));
+        var decl = assertInstanceOf(MiniJSParser.FunctionDeclarationContext.class, fn.functionDecl());
+        var body = assertInstanceOf(MiniJSParser.BlockStatementContext.class, decl.block());
+        var yieldExpr = assertInstanceOf(MiniJSParser.YieldExpressionContext.class,
+                firstExpression(body.statement(0)));
+        var operand = assertInstanceOf(MiniJSParser.YieldArgumentContext.class, yieldExpr.yieldOperand());
+        assertInstanceOf(MiniJSParser.AdditiveExpressionContext.class, operand.expression());
     }
 
     @Test
     void associativityMatchesJavaScriptSpecification() {
-        MiniJSParser[] p = new MiniJSParser[1];
-
         // 2 ** 3 ** 2 => right-associative: 2 ** (3 ** 2)
-        var powTree = parseTree("2 ** 3 ** 2;", p);
-        var powExpr = assertInstanceOf(
-                MiniJSParser.PowerExpressionContext.class,
-                powTree.statement(0).expressionStatement().sequenceExpression().expression(0));
+        var powExpr = assertInstanceOf(MiniJSParser.PowerExpressionContext.class,
+                parseExpression("2 ** 3 ** 2;"));
         assertEquals("2", powExpr.expression(0).getText());
         assertInstanceOf(MiniJSParser.PowerExpressionContext.class, powExpr.expression(1));
 
         // 8 / 4 / 2 => left-associative: (8 / 4) / 2
-        var divTree = parseTree("8 / 4 / 2;", p);
-        var divExpr = assertInstanceOf(
-                MiniJSParser.MultiplicativeExpressionContext.class,
-                divTree.statement(0).expressionStatement().sequenceExpression().expression(0));
+        var divExpr = assertInstanceOf(MiniJSParser.MultiplicativeExpressionContext.class,
+                parseExpression("8 / 4 / 2;"));
         assertInstanceOf(MiniJSParser.MultiplicativeExpressionContext.class, divExpr.expression(0));
         assertEquals("2", divExpr.expression(1).getText());
 
         // 10 - 4 - 3 => left-associative: (10 - 4) - 3
-        var subTree = parseTree("10 - 4 - 3;", p);
-        var subExpr = assertInstanceOf(
-                MiniJSParser.AdditiveExpressionContext.class,
-                subTree.statement(0).expressionStatement().sequenceExpression().expression(0));
+        var subExpr = assertInstanceOf(MiniJSParser.AdditiveExpressionContext.class,
+                parseExpression("10 - 4 - 3;"));
         assertInstanceOf(MiniJSParser.AdditiveExpressionContext.class, subExpr.expression(0));
         assertEquals("3", subExpr.expression(1).getText());
 
         // a ? 1 : b ? 2 : 3 => right-associative
-        var condTree = parseTree("a ? 1 : b ? 2 : 3;", p);
-        var condExpr = assertInstanceOf(
-                MiniJSParser.ConditionalExpressionContext.class,
-                condTree.statement(0).expressionStatement().sequenceExpression().expression(0));
-        assertInstanceOf(MiniJSParser.ConditionalExpressionContext.class, condExpr.conditionalAlternate().expression());
+        var condExpr = assertInstanceOf(MiniJSParser.ConditionalExpressionContext.class,
+                parseExpression("a ? 1 : b ? 2 : 3;"));
+        var alternate = assertInstanceOf(MiniJSParser.AlternateExpressionContext.class,
+                condExpr.conditionalAlternate());
+        assertInstanceOf(MiniJSParser.ConditionalExpressionContext.class, alternate.expression());
 
         // a = b = 3 => right-associative
-        var assignTree = parseTree("a = b = 3;", p);
-        var assignExpr = assertInstanceOf(
-                MiniJSParser.AssignmentExpressionContext.class,
-                assignTree.statement(0).expressionStatement().sequenceExpression().expression(0));
+        var assignExpr = assertInstanceOf(MiniJSParser.AssignmentExpressionContext.class,
+                parseExpression("a = b = 3;"));
         assertEquals("a", assignExpr.expression(0).getText());
         assertInstanceOf(MiniJSParser.AssignmentExpressionContext.class, assignExpr.expression(1));
     }
 
     @Test
     void danglingElseBindsToNearestIf() {
-        MiniJSParser[] p = new MiniJSParser[1];
-        ParseTree tree = parseTree("if (a) if (b) x = 1; else x = 2;", p);
-        var outerIf = ((MiniJSParser.ProgramContext) tree).statement(0).ifStatement();
+        var tree = parseTree("if (a) if (b) x = 1; else x = 2;");
+        var outer = assertInstanceOf(MiniJSParser.StmtIfContext.class, tree.statement(0));
+        var outerIf = assertInstanceOf(MiniJSParser.IfStatementContext.class, outer.ifStmt());
         assertNull(outerIf.ELSE(), "Outer if must not claim the else");
-        var innerIf = outerIf.statement(0).ifStatement();
+        var inner = assertInstanceOf(MiniJSParser.StmtIfContext.class, outerIf.consequent);
+        var innerIf = assertInstanceOf(MiniJSParser.IfStatementContext.class, inner.ifStmt());
         assertNotNull(innerIf.ELSE(), "Inner if must claim the else");
     }
 
