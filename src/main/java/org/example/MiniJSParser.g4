@@ -2,12 +2,45 @@ parser grammar MiniJSParser;
 
 options { tokenVocab=MiniJS; }
 
+@members {
+    private final AssignmentTargets targets = new AssignmentTargets(this);
+
+    private static boolean isLogical(ExpressionContext operand) {
+        return operand instanceof LogicalAndExpressionContext
+                || operand instanceof LogicalOrExpressionContext;
+    }
+
+    private static boolean isUnaryBase(ExpressionContext base) {
+        return base instanceof AwaitExpressionContext
+                || base instanceof UnaryExpressionContext unary
+                && unary.op.getType() != INCREMENT && unary.op.getType() != DECREMENT;
+    }
+
+    private void checkPostfix() {
+        switch (_input.LA(1)) {
+            case DOT, OPTIONAL_CHAIN, LBRACKET, LPAREN, TEMPLATE_START ->
+                notifyErrorListeners("Parenthesize a postfix update before accessing or calling its result");
+        }
+    }
+
+    // Whitespace is skipped and line breaks may be inside hidden comments.
+    private boolean lineBreakBefore() {
+        Token previous = _input.LT(-1);
+        Token next = _input.LT(1);
+        int start = previous.getStopIndex() + 1;
+        if (start >= next.getStartIndex()) return false;
+        String gap = previous.getInputStream().getText(Interval.of(start, next.getStartIndex() - 1));
+        return gap.indexOf('\n') >= 0 || gap.indexOf('\r') >= 0
+                || gap.indexOf(0x2028) >= 0 || gap.indexOf(0x2029) >= 0;
+    }
+}
+
 // =====================================
 // 1.PROGRAM AND STATEMENTS
 // =====================================
 
 prog
-    : statement* EOF  # Program
+    : statement* EOF {targets.finish();}  # Program
     ;
 
 statement
@@ -35,7 +68,13 @@ statement
     ;
 
 block
-    : LBRACE statement* RBRACE  # BlockStatement
+    : LBRACE statement* blockTail? RBRACE  # BlockStatement
+    ;
+
+// The closing brace can terminate the last expression, including a labeled one.
+blockTail
+    : IDENTIFIER COLON blockTail              # TrailingLabel
+    | {_input.LA(1) != LBRACE}? sequenceExpr  # TrailingExpression
     ;
 
 emptyStmt
@@ -54,7 +93,10 @@ variableKind
     ;
 
 declarator
-    : bindingTarget (ASSIGN expression)?  # VariableDeclarator
+    : target=bindingTarget (ASSIGN value=expression)?
+      {if ($value.ctx == null && !($target.ctx instanceof BindingIdentifierContext))
+          notifyErrorListeners("Destructuring declaration requires an initializer");}
+        # VariableDeclarator
     ;
 
 initializedDeclarator
@@ -69,26 +111,30 @@ bindingTarget
 
 arrayBindingPattern
     : LBRACKET
-      (COMMA* bindingElement
-       (COMMA+ bindingElement)* COMMA* | COMMA*)
+      (COMMA | bindingElement COMMA)* (bindingElement | restBinding)?
       RBRACKET  # ArrayPattern
     ;
 
 objectBindingPattern
     : LBRACE
-      (objectBindingProperty
-       (COMMA objectBindingProperty)* COMMA?)?
+      (objectBindingProperty COMMA)* (objectBindingProperty | objectRest)?
       RBRACE  # ObjectPattern
     ;
 
 bindingElement
-    : ELLIPSIS bindingTarget              # RestElement
-    | bindingTarget (ASSIGN expression)?  # PatternElement
+    : bindingTarget (ASSIGN expression)?  # PatternElement
+    ;
+
+restBinding
+    : ELLIPSIS bindingTarget  # RestElement
+    ;
+
+objectRest
+    : ELLIPSIS IDENTIFIER  # RestProperty
     ;
 
 objectBindingProperty
-    : ELLIPSIS bindingTarget             # RestProperty
-    | propertyName COLON bindingElement  # BindingProperty
+    : propertyName COLON bindingElement  # BindingProperty
     | IDENTIFIER (ASSIGN expression)?    # ShorthandBindingProperty
     ;
 
@@ -128,14 +174,14 @@ forInitializer
 forOfHead
     : (variableKind bindingTarget
       | bindingTarget
-      | expression)
+      | target=expression {targets.check($target.ctx, true);})
       ofKeyword expression  # ForOfBinding
     ;
 
 forIteratorHead
     : (variableKind bindingTarget
       | bindingTarget
-      | expression)
+      | target=expression {targets.check($target.ctx, true);})
       (IN | ofKeyword) expression  # ForIteratorBinding
     ;
 
@@ -166,11 +212,13 @@ finallyClause
     ;
 
 returnStmt
-    : RETURN expression? SEMI  # ReturnStatement
+    : RETURN (SEMI
+             | {lineBreakBefore() || _input.LA(1) == RBRACE}?
+             | {!lineBreakBefore()}? expression (SEMI | {_input.LA(1) == RBRACE}?))  # ReturnStatement
     ;
 
 throwStmt
-    : THROW expression SEMI  # ThrowStatement
+    : THROW {!lineBreakBefore()}? expression (SEMI | {_input.LA(1) == RBRACE}?)  # ThrowStatement
     ;
 
 breakStmt
@@ -194,7 +242,7 @@ labeledStmt
     ;
 
 expressionStmt
-    : sequenceExpr SEMI  # ExpressionStatement
+    : {_input.LA(1) != LBRACE}? sequenceExpr SEMI  # ExpressionStatement
     ;
 
 // =====================================
@@ -216,13 +264,12 @@ formalParameters
     ;
 
 formalParameterList
-    : formalParameter
-      (COMMA formalParameter)* COMMA?  # ParameterList
+    : (formalParameter (COMMA formalParameter)* (COMMA restBinding?)?
+      | restBinding)  # ParameterList
     ;
 
 formalParameter
-    : ELLIPSIS bindingTarget              # RestParameter
-    | bindingTarget (ASSIGN expression)?  # Parameter
+    : bindingTarget (ASSIGN expression)?  # Parameter
     ;
 
 arrowFunction
@@ -235,8 +282,8 @@ arrowParameters
     ;
 
 arrowBody
-    : block       # ArrowBlockBody
-    | expression  # ArrowExpressionBody
+    : block                               # ArrowBlockBody
+    | {_input.LA(1) != LBRACE}? expression  # ArrowExpressionBody
     ;
 
 // =====================================
@@ -370,12 +417,11 @@ getOrSetKeyword
 // Stronger operators appear before weaker operators.
 
 expression
-    : expression DOT (propertyName | PRIVATE_IDENTIFIER)
+    : expression DOT dotName
         # MemberExpression
 
     | expression OPTIONAL_CHAIN
-      (propertyName
-       | PRIVATE_IDENTIFIER
+      (dotName
        | LBRACKET sequenceExpr RBRACKET
        | LPAREN argumentList? RPAREN)
         # OptionalChainExpression
@@ -389,13 +435,16 @@ expression
     | expression templateString
         # TaggedTemplateExpression
 
-    | expression op=(INCREMENT | DECREMENT)
+    | target=expression op=(INCREMENT | DECREMENT)
+      {targets.check($target.ctx, false); checkPostfix();}
         # PostfixUpdateExpression
 
     | op=(INCREMENT | DECREMENT
        | PLUS | MINUS | NOT | BIT_NOT
        | TYPEOF | VOID | DELETE)
-      expression
+      operand=expression
+      {if ($op.type == INCREMENT || $op.type == DECREMENT)
+          targets.check($operand.ctx, false);}
         # UnaryExpression
 
     | AWAIT expression
@@ -405,7 +454,10 @@ expression
       (LPAREN argumentList? RPAREN)?
         # NewExpression
 
-    | <assoc=right> expression op=POWER expression
+    | <assoc=right> base=expression op=POWER
+      {if (isUnaryBase($base.ctx))
+          notifyErrorListeners($op, "Parenthesize the unary expression before '**'", null);}
+      expression
         # PowerExpression
 
     | expression op=(MULTIPLY | DIVIDE | MOD) expression
@@ -448,7 +500,9 @@ expression
     | expression op=LOGICAL_OR expression
         # LogicalOrExpression
 
-    | expression op=NULLISH expression
+    | left=expression op=NULLISH right=expression
+      {if (isLogical($left.ctx) || isLogical($right.ctx))
+          notifyErrorListeners($op, "Mixing '??' with '&&' or '||' requires parentheses", null);}
         # NullishExpression
 
     | <assoc=right>
@@ -456,7 +510,9 @@ expression
         # ConditionalExpression
 
     | <assoc=right>
-      expression op=assignmentOperator expression
+      target=expression
+      {targets.check($target.ctx, _input.LA(1) == ASSIGN);}
+      op=assignmentOperator expression
         # AssignmentExpression
 
     | YIELD MULTIPLY yieldOperand
@@ -478,7 +534,7 @@ yieldOperand
 
 constructorTarget
     : primaryExpression
-      (DOT propertyName | LBRACKET expression RBRACKET)*  # ConstructorReference
+      (DOT dotName | LBRACKET expression RBRACKET)*  # ConstructorReference
     | NEW constructorTarget
       (LPAREN argumentList? RPAREN)?                      # NestedConstructor
     ;
@@ -522,7 +578,7 @@ primaryExpression
     | functionExpr                        # PrimaryFunction
     | classExpr                           # PrimaryClass
     | templateString                      # PrimaryTemplate
-    | IMPORT DOT propertyName             # MetaProperty
+    | IMPORT DOT {_input.LT(1).getText().equals("meta")}? IDENTIFIER  # MetaProperty
     | IMPORT LPAREN argumentList? RPAREN  # ImportExpression
     | LPAREN sequenceExpr RPAREN          # ParenthesizedExpression
     ;
@@ -555,7 +611,13 @@ objectProperty
     | propertyName COLON expression        # Property
     | (asyncKeyword | getOrSetKeyword)? MULTIPLY?
       propertyName formalParameters block  # ObjectMethod
-    | IDENTIFIER                           # ShorthandProperty
+    | IDENTIFIER (ASSIGN {targets.recordDefault($IDENTIFIER);} expression)?
+        # ShorthandProperty
+    ;
+
+// A dotted access takes a name. Literal and computed keys belong to definitions.
+dotName
+    : (IDENTIFIER | keywordAsName | PRIVATE_IDENTIFIER)  # MemberName
     ;
 
 propertyName

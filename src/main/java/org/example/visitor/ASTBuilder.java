@@ -31,6 +31,13 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
         return trees.stream().map(this::visit).toList();
     }
 
+    private List<ASTNode> nodesWithTail(List<? extends ParseTree> trees, ParseTree tail) {
+        var result = new ArrayList<ASTNode>();
+        for (var tree : trees) result.add(visit(tree));
+        if (tail != null) result.add(visit(tail));
+        return result;
+    }
+
     // ANTLR has one visitor return type. List rules temporarily carry their
     // results together until the enclosing node takes the list as a field.
     private static final class NodeList extends ASTNode {
@@ -62,13 +69,31 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
         return value == null ? target : new AssignmentPattern(target, visit(value));
     }
 
+    // The parser reads assignment targets as expressions. Reinterpret only
+    // target positions, leaving keys, member lookups and default values intact.
+    private ASTNode asPattern(ASTNode node) {
+        return switch (node) {
+            case null -> null; // array hole
+            case ArrayExpression array ->
+                    new ArrayPattern(array.elements().stream().map(this::asPattern).toList());
+            case ObjectExpression object ->
+                    new ObjectPattern(object.properties().stream().map(this::asPattern).toList());
+            case Property property -> new Property(property.kind(), property.key(), asPattern(property.value()),
+                    property.computed(), property.method(), property.shorthand());
+            case SpreadElement spread -> new RestElement(asPattern(spread.argument()));
+            case AssignmentExpression assignment -> new AssignmentPattern(assignment.left(), assignment.right());
+            default -> node;
+        };
+    }
+
     // Only commas at the array's own level count. A trailing comma after a
     // value ends its slot, but a comma in an empty slot denotes a hole.
     private List<ASTNode> arraySlots(List<ParseTree> children) {
         var elements = new ArrayList<ASTNode>();
         boolean empty = true;
         for (var child : children) {
-            if (child instanceof ArrayElementContext || child instanceof BindingElementContext) {
+            if (child instanceof ArrayElementContext || child instanceof BindingElementContext
+                    || child instanceof RestBindingContext) {
                 elements.add(visit(child));
                 empty = false;
             } else if (child instanceof TerminalNode token && token.getSymbol().getType() == MiniJS.COMMA) {
@@ -193,7 +218,17 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
 
     @Override
     public ASTNode visitBlockStatement(BlockStatementContext ctx) {
-        return new BlockStatement(nodes(ctx.statement()));
+        return new BlockStatement(nodesWithTail(ctx.statement(), ctx.blockTail()));
+    }
+
+    @Override
+    public ASTNode visitTrailingLabel(TrailingLabelContext ctx) {
+        return new LabeledStatement(id(ctx.IDENTIFIER()), visit(ctx.blockTail()));
+    }
+
+    @Override
+    public ASTNode visitTrailingExpression(TrailingExpressionContext ctx) {
+        return new ExpressionStatement(visit(ctx.sequenceExpr()));
     }
 
     @Override
@@ -243,7 +278,7 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
 
     @Override
     public ASTNode visitObjectPattern(ObjectPatternContext ctx) {
-        return new ObjectPattern(nodes(ctx.objectBindingProperty()));
+        return new ObjectPattern(nodesWithTail(ctx.objectBindingProperty(), ctx.objectRest()));
     }
 
     @Override
@@ -258,7 +293,7 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
 
     @Override
     public ASTNode visitRestProperty(RestPropertyContext ctx) {
-        return new RestElement(visit(ctx.bindingTarget()));
+        return new RestElement(id(ctx.IDENTIFIER()));
     }
 
     @Override
@@ -276,7 +311,7 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
     // Statements and control flow
 
     private ASTNode loopBinding(VariableKindContext kind, BindingTargetContext target, ExpressionContext first) {
-        if (target == null) return visit(first);
+        if (target == null) return asPattern(visit(first));
         ASTNode binding = visit(target);
         return kind == null ? binding
                 : new VariableDeclaration(kind.getText(), List.of(new VariableDeclarator(binding, null)));
@@ -441,12 +476,7 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
 
     @Override
     public ASTNode visitParameterList(ParameterListContext ctx) {
-        return new NodeList(nodes(ctx.formalParameter()));
-    }
-
-    @Override
-    public ASTNode visitRestParameter(RestParameterContext ctx) {
-        return new RestElement(visit(ctx.bindingTarget()));
+        return new NodeList(nodesWithTail(ctx.formalParameter(), ctx.restBinding()));
     }
 
     @Override
@@ -664,14 +694,14 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
         return optional ? new ChainExpression(result) : result;
     }
 
-    private ASTNode memberName(PropertyNameContext name, TerminalNode privateName) {
-        return name != null ? visit(name) : privateId(privateName);
+    @Override
+    public ASTNode visitMemberName(MemberNameContext ctx) {
+        return ctx.PRIVATE_IDENTIFIER() != null ? privateId(ctx.PRIVATE_IDENTIFIER()) : new Identifier(ctx.getText());
     }
 
     @Override
     public ASTNode visitMemberExpression(MemberExpressionContext ctx) {
-        return access(ctx.expression(), false, object -> new MemberExpression(object,
-                memberName(ctx.propertyName(), ctx.PRIVATE_IDENTIFIER()), ctx.propertyName() instanceof ComputedKeyContext));
+        return access(ctx.expression(), false, object -> new MemberExpression(object, visit(ctx.dotName()), false));
     }
 
     @Override
@@ -679,10 +709,9 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
         if (ctx.LPAREN() != null) {
             return access(ctx.expression(), true, call -> new CallExpression(call, items(ctx.argumentList()), true));
         }
-        boolean computed = ctx.sequenceExpr() != null || ctx.propertyName() instanceof ComputedKeyContext;
+        boolean computed = ctx.sequenceExpr() != null;
         return access(ctx.expression(), true, object -> {
-            ASTNode property = ctx.sequenceExpr() != null ? visit(ctx.sequenceExpr())
-                    : memberName(ctx.propertyName(), ctx.PRIVATE_IDENTIFIER());
+            ASTNode property = computed ? visit(ctx.sequenceExpr()) : visit(ctx.dotName());
             return new MemberExpression(object, property, computed, true);
         });
     }
@@ -800,7 +829,7 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
 
     @Override
     public ASTNode visitAssignmentExpression(AssignmentExpressionContext ctx) {
-        return new AssignmentExpression(ctx.op.getText(), visit(ctx.expression(0)), visit(ctx.expression(1)));
+        return new AssignmentExpression(ctx.op.getText(), asPattern(visit(ctx.expression(0))), visit(ctx.expression(1)));
     }
 
     @Override
@@ -833,8 +862,8 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
         ASTNode target = visit(ctx.primaryExpression());
         // Preserve interleaved dot and bracket lookups in new ns.table[i].Type().
         for (var child : ctx.children) {
-            if (child instanceof PropertyNameContext key) {
-                target = new MemberExpression(target, visit(key), key instanceof ComputedKeyContext);
+            if (child instanceof DotNameContext key) {
+                target = new MemberExpression(target, visit(key), false);
             } else if (child instanceof ExpressionContext index) {
                 target = new MemberExpression(target, visit(index), true);
             }
@@ -922,7 +951,7 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
 
     @Override
     public ASTNode visitMetaProperty(MetaPropertyContext ctx) {
-        return new MetaProperty(new Identifier(ctx.IMPORT().getText()), visit(ctx.propertyName()));
+        return new MetaProperty(new Identifier(ctx.IMPORT().getText()), id(ctx.IDENTIFIER()));
     }
 
     @Override
@@ -989,7 +1018,7 @@ public final class ASTBuilder extends MiniJSParserBaseVisitor<ASTNode> {
     @Override
     public ASTNode visitShorthandProperty(ShorthandPropertyContext ctx) {
         var key = id(ctx.IDENTIFIER());
-        return new Property("init", key, key, false, false, true);
+        return new Property("init", key, withDefault(key, ctx.expression()), false, false, true);
     }
 
     @Override

@@ -247,4 +247,106 @@ class MiniJSParserTest {
     void invalidProgramsAreRejected(String source) {
         assertInvalidSyntax(source);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "let [x];", "var {x};", "let x, {y = 2};", "for (let [x]; ; ) {}",
+            "{x} = obj;", "{x: obj.y} = obj;", "if (ok) {x} = obj;",
+            "const f = () => {x} = obj;", "const f = () => {x: 1, y: 2};", "() => {...obj};",
+            "a && b ?? c;", "a || b ?? c;", "a ?? b && c;", "a ?? b || c;", "x = a ?? b ?? c && d;",
+            "obj.'name';", "obj.[key];", "obj?.'name';", "new obj.[key]();", "obj. 12;", "import.foo;",
+            "x++.p = 2;", "x++[0] = 2;", "x--.p;", "x++?.y;", "x++();",
+            "-2 ** 2;", "!x ** y;", "typeof x ** 2;", "a ** -b ** c;",
+            "async function f() { return await x ** 2; }"
+    })
+    void rejectsInvalidContextsAndOperators(String source) {
+        var result = Main.parse(source);
+        assertFalse(result.syntaxErrors().isEmpty(), source);
+        assertNull(result.ast());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "let x, [a] = arr, {b} = obj;", "for (let [x] of arr) {}", "for (var {y} in t) {}",
+            "({x} = obj);", "const f = () => ({x} = obj);", "const f = () => ({x: 1, y: 2});",
+            "const f = () => {x: 1;};", "const f = () => {x, y};", "let x = {a: 1}.a;",
+            "a ?? (b || c);", "(a ?? b) && c;", "(a && b) ?? c;", "a || (b ?? c);", "a ?? b ?? c;",
+            "obj['x'];", "obj.default = 1;", "obj?.return;", "obj?.[i];", "1..toString();",
+            "(x++).p = 2;", "(x--)[0] = 2;", "x++ + y;", "++x ** 2;", "x++ ** 2;",
+            "(-2) ** 2;", "2 ** -2;", "-(2 ** 2);", "async function f() { return (await x) ** 2; }"
+    })
+    void acceptsGroupedExpressionsAndValidBindings(String source) {
+        assertValid(source);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "let [...a, b] = arr;", "const [x, ...a,] = arr;", "let [...a,,] = arr;",
+            "let {...r, x} = obj;", "const {x, ...r,} = obj;", "let {x: ...r} = obj;",
+            "let {...[a]} = obj;", "const [{...x, y}] = arr;", "try {} catch ([...x, y]) {}",
+            "function f(...args, x) {}", "function f(...args,) {}", "(...a, b) => b;",
+            "const f = (a, ...args,) => a;", "class C { f(...args, x) {} }",
+            "for ([...x, y] of arr) {}", "for (let {...r, x} in obj) {}",
+            "async function f() { for await ([...x,] of arr) {} }",
+            "[...r,] = arr;", "({ ...r, x } = obj);", "const value = {x = 1};",
+            "({x = 1});", "({x = {y = 2}} = obj);"
+    })
+    void rejectsMisplacedRestAndDefaultsOutsidePatterns(String source) {
+        var result = Main.parse(source);
+        assertTrue(result.lexicalErrors().isEmpty());
+        assertFalse(result.syntaxErrors().isEmpty(), source);
+        assertNull(result.ast());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "let [, a, , ...tail] = arr;", "let [...[x, y]] = arr;", "const {x, ...others} = obj;",
+            "let [a, ,] = arr;", "let {x,} = obj;", "function f(x,) {}", "function f(...[a,b]) {}",
+            "let f = (x, ...rest) => rest;", "for ([...items] of rows) {}",
+            "const xs = [...arr, 1, ...tail,];", "let v = {...obj, x, ...more,};", "f(...xs, x, ...ys);",
+            "([{x = 1}, ...rest] = rows);", "({x = 1, ...obj.rest} = value);"
+    })
+    void acceptsFinalRestAndAllowsSpreadBeforeOtherValues(String source) {
+        assertValid(source);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "1 = 2;", "a + b = c;", "(a + b)++;", "++1;", "f() = x;",
+            "true += 1;", "(a, b) = x;", "obj?.x = 2;", "obj?.x.y += 1;",
+            "obj?.f().x++;", "--f();", "a++ = b;", "++(x = 2);", "x = 3 = y;",
+            "x && y ||= z;", "this = x;", "obj?.[i]--;", "++[x];", "[x] += y;",
+            "[x, 1] = values;", "({a: f()} = obj);", "[...rest, x] = arr;",
+            "({a, ...rest,} = obj);", "for (1 of items) {}", "for (f() in obj) {}"
+    })
+    void invalidWriteTargetsAreSyntaxErrors(String source) {
+        var result = Main.parse(source);
+        assertTrue(result.lexicalErrors().isEmpty());
+        assertFalse(result.syntaxErrors().isEmpty(), source);
+        assertNull(result.ast());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "x = y = 2;", "obj.x += 1;", "arr[i]++;", "--obj.count;", "++(i);",
+            "getObj().value = 1;", "(obj?.nested).value = 1;", "obj[key?.name]--;",
+            "a &&= b;", "a ??= b;", "a **= b;", "a = b ? c : d = e;",
+            "x = ++i + j--;", "++i * 3;", "-(x + y);", "!f();",
+            "[a, , b = 1, ...tail] = values;", "({x, y: obj.z, ...rest} = record);",
+            "[{x: [a, b]}, obj.key] = values;", "for (getObj().key in obj) {}",
+            "for (obj[i] of list) {}", "class C { #n; inc() { return ++this.#n; } }"
+    })
+    void validWriteTargetsAndOrdinaryUnaryExpressionsStillParse(String source) {
+        assertValid(source);
+    }
+
+    @Test
+    void reportsInvalidTargetLocationsAndSkipsNameChecks() {
+        var result = Main.parse("let x;\n  1 = x;\n  ++f();", true);
+        assertEquals(2, result.syntaxErrors().size());
+        assertTrue(result.syntaxErrors().get(0).contains("2:2"));
+        assertTrue(result.syntaxErrors().get(1).contains("3:4"));
+        assertTrue(result.semanticErrors().isEmpty());
+        assertNull(result.ast());
+    }
 }

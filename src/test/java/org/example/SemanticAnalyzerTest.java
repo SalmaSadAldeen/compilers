@@ -59,6 +59,17 @@ class SemanticAnalyzerTest {
     }
 
     @Test
+    void distinguishesRestDeclarationsFromAssignmentsAndChecksDefaults() {
+        assertTrue(diagnostics("const {x, ...other} = {x: 1}; other.x;").isEmpty());
+        assertTrue(diagnostics("function f(x, ...args) { return args[x]; }").isEmpty());
+        assertTrue(diagnostics("let x, tail; ({x = 0, ...tail} = {});").isEmpty());
+        var errors = diagnostics("({x = missing, ...tail} = {});");
+        assertEquals(3, errors.size());
+        assertTrue(errors.get(1).contains("'missing' not declared"));
+        assertEquals(1, diagnostics("for ({...r} of []) {}").size());
+    }
+
+    @Test
     void distinguishesBlockAndFunctionBindings() {
         assertEquals(List.of("Semantic error at 3:0 - 'x' not declared"), diagnostics("""
                 { let x = 1; var y = x; }

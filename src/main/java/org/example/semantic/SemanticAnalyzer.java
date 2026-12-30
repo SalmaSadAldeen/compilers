@@ -62,6 +62,7 @@ public final class SemanticAnalyzer extends MiniJSParserBaseVisitor<Void> {
     public Void visitShorthandProperty(ShorthandPropertyContext ctx) {
         // In {x} the value is a reference. In {x: 1} the key is just a name.
         use(ctx.IDENTIFIER().getSymbol());
+        if (ctx.expression() != null) visit(ctx.expression());
         return null;
     }
 
@@ -203,6 +204,12 @@ public final class SemanticAnalyzer extends MiniJSParserBaseVisitor<Void> {
 
     @Override
     public Void visitBindingIdentifier(BindingIdentifierContext ctx) {
+        binding(ctx.IDENTIFIER());
+        return null;
+    }
+
+    @Override
+    public Void visitRestProperty(RestPropertyContext ctx) {
         binding(ctx.IDENTIFIER());
         return null;
     }
